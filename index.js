@@ -2,6 +2,7 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import Stripe from "stripe";
+import { createInvoicePdf } from "./invoice.js";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify, errors } from "jose";
 
@@ -11,7 +12,10 @@ const missingEnv = requiredEnv.filter(k => !E[k]?.trim());
 if (missingEnv.length)
   throw new Error(`Missing required environment variables: ${missingEnv.join(", ")}. Create .env from .env.example and set real values.`);
 
-const stripe = E.STRIPE_SECRET_KEY?.trim() ? new Stripe(E.STRIPE_SECRET_KEY) : null;
+const stripeSecretKey = E.STRIPE_SECRET_KEY?.trim() || "";
+const stripeSecretKeyIsValid = /^sk_(test|live)_/.test(stripeSecretKey);
+const stripeWebhookSecret = E.STRIPE_WEBHOOK_SECRET?.trim() || "";
+const stripe = stripeSecretKeyIsValid ? new Stripe(stripeSecretKey) : null;
 const client = new MongoClient(E.MONGODB_URI);
 const db = client.db(E.MONGODB_DATABASE);
 const [users, services, bookings, payments] = ["user","services","bookings","payments"].map(n => db.collection(n));
@@ -32,7 +36,8 @@ const connect = () => (ready ??= (async () => {
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const requireStripe = () => {
-  if (!stripe) throw fail(503, "Payments are unavailable: STRIPE_SECRET_KEY is not configured");
+  if (!stripeSecretKey) throw fail(503, "Payments are unavailable: set STRIPE_SECRET_KEY in server/.env.");
+  if (!stripeSecretKeyIsValid) throw fail(503, "Invalid STRIPE_SECRET_KEY format. Use a Stripe sk_test_... or sk_live_... secret key in server/.env, then restart the backend.");
   return stripe;
 };
 const oid = v => { if (!ObjectId.isValid(v)) throw fail(400, "Invalid id"); return new ObjectId(v); };
@@ -97,10 +102,12 @@ app.use(cors({ origin: E.FRONTEND_URL }));
 app.use(async (req, res, next) => { await connect(); next(); });
 app.post("/api/payments/webhook", express.raw({ type: "application/json" }), async (req, res) => {
   const stripeClient = requireStripe();
-  if (!E.STRIPE_WEBHOOK_SECRET?.trim())
+  if (!stripeWebhookSecret)
     throw fail(503, "Payments are unavailable: STRIPE_WEBHOOK_SECRET is not configured");
+  if (!/^whsec_/.test(stripeWebhookSecret))
+    throw fail(503, "Invalid STRIPE_WEBHOOK_SECRET format. Use the webhook signing secret beginning with whsec_ in server/.env.");
   let event;
-  try { event = stripeClient.webhooks.constructEvent(req.body, req.headers["stripe-signature"], E.STRIPE_WEBHOOK_SECRET); }
+  try { event = stripeClient.webhooks.constructEvent(req.body, req.headers["stripe-signature"], stripeWebhookSecret); }
   catch { throw fail(400, "Invalid signature"); }
   if (["checkout.session.completed","checkout.session.async_payment_succeeded"].includes(event.type)
     && event.data.object.payment_status === "paid") await finalize(event.data.object.id);
@@ -111,6 +118,35 @@ app.use(express.json());
 const visible = { approvalStatus: "approved", isAvailable: true };
 const CATEGORIES = ["Smartphone","Laptop & PC","AC","Refrigerator","TV","Washing Machine","Electrical"];
 const MODES = ["Home Visit","Shop Drop-off"];
+const ACTIVE_BOOKING_STATUSES = ["requested","accepted","in-progress"];
+
+function serviceFields(body, user) {
+  if (!CATEGORIES.includes(body.category) || !MODES.includes(body.serviceMode))
+    throw fail(400, "Invalid category or mode");
+  return {
+    title: text(body.title, "title", 3, 120),
+    category: body.category,
+    serviceMode: body.serviceMode,
+    description: text(body.description, "description", 20),
+    image: text(body.image, "image"),
+    basePrice: money(body.basePrice),
+    estimatedDuration: text(body.estimatedDuration, "duration"),
+    serviceArea: text(body.serviceArea, "area"),
+    technicianName: user.name,
+    technicianEmail: user.email,
+  };
+}
+
+async function addTechnicianImages(records) {
+  const emails = [...new Set(records.map(record => record.technicianEmail).filter(Boolean))];
+  if (!emails.length) return records.map(record => ({ ...record, technicianImage: null }));
+  const technicians = await users.find(
+    { role: "technician", email: { $in: emails } },
+    { projection: { email: 1, image: 1 } },
+  ).toArray();
+  const images = new Map(technicians.map(technician => [technician.email, technician.image || null]));
+  return records.map(record => ({ ...record, technicianImage: images.get(record.technicianEmail) || null }));
+}
 
 app.get("/api/health", (req, res) => ok(res, "ok"));
 app.get("/api/services", async (req, res) => {
@@ -130,29 +166,106 @@ app.get("/api/services", async (req, res) => {
   res.json({ success: true, data, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } });
 });
 app.get("/api/services/:id", async (req, res) => {
-  const s = await services.findOne({ _id: oid(req.params.id), ...visible }, { projection: { technicianEmail: 0 } });
+  const s = await services.findOne({ _id: oid(req.params.id), ...visible });
   if (!s) throw fail(404, "Service not found");
-  ok(res, s);
+  const [serviceWithImage] = await addTechnicianImages([s]);
+  const publicService = { ...serviceWithImage };
+  delete publicService.technicianEmail;
+  ok(res, publicService);
 });
 app.post("/api/services", auth("technician"), async (req, res) => {
-  const b = req.body ?? {};
-  if (!CATEGORIES.includes(b.category) || !MODES.includes(b.serviceMode)) throw fail(400, "Invalid category or mode");
-  const doc = { title: text(b.title, "title", 3, 120), category: b.category, serviceMode: b.serviceMode,
-    description: text(b.description, "description", 20), image: text(b.image, "image"), basePrice: money(b.basePrice),
-    estimatedDuration: text(b.estimatedDuration, "duration"), serviceArea: text(b.serviceArea, "area"),
-    technicianName: req.user.name, technicianEmail: req.user.email,
+  const doc = { ...serviceFields(req.body ?? {}, req.user),
     approvalStatus: "pending", isAvailable: true, createdAt: new Date() };
   await services.insertOne(doc);
   ok(res, doc, 201);
 });
+app.get("/api/technician/services", auth("technician"), async (req, res) =>
+  ok(res, await services.find({ technicianEmail: req.user.email }).sort({ createdAt: -1 }).toArray()));
+app.put("/api/technician/services/:id", auth("technician"), async (req, res) => {
+  const _id = oid(req.params.id);
+  const fields = serviceFields(req.body ?? {}, req.user);
+  const r = await services.updateOne(
+    { _id, technicianEmail: req.user.email },
+    { $set: { ...fields, approvalStatus: "pending", updatedAt: new Date() } },
+  );
+  if (!r.matchedCount) throw fail(404, "Service not found");
+  ok(res, { ...fields, approvalStatus: "pending" });
+});
+app.delete("/api/technician/services/:id", auth("technician"), async (req, res) => {
+  const _id = oid(req.params.id);
+  const serviceId = String(_id);
+  const service = await services.findOne({ _id, technicianEmail: req.user.email }, { projection: { _id: 1 } });
+  if (!service) throw fail(404, "Service not found");
+  if (await bookings.findOne({ serviceId, status: { $in: ACTIVE_BOOKING_STATUSES } }, { projection: { _id: 1 } }))
+    throw fail(409, "Cannot delete a service with active booking requests");
+  await services.deleteOne({ _id, technicianEmail: req.user.email });
+  ok(res, { deleted: true });
+});
+app.patch("/api/technician/services/:id/availability", auth("technician"), async (req, res) => {
+  const { isAvailable } = req.body ?? {};
+  if (typeof isAvailable !== "boolean") throw fail(400, "Invalid availability");
+  const _id = oid(req.params.id);
+  const filter = { _id, technicianEmail: req.user.email };
+  if (isAvailable) filter.approvalStatus = "approved";
+  const r = await services.updateOne(filter, { $set: { isAvailable } });
+  if (!r.matchedCount) {
+    if (!(await services.findOne({ _id, technicianEmail: req.user.email }, { projection: { _id: 1 } })))
+      throw fail(404, "Service not found");
+    throw fail(409, "Only approved services can be published");
+  }
+  ok(res, { isAvailable });
+});
 app.get("/api/admin/services", auth("admin"), async (req, res) =>
-  ok(res, await services.find().sort({ approvalStatus: -1, createdAt: -1 }).limit(100).toArray()));
+  ok(res, await services.find().sort({ approvalStatus: -1, createdAt: -1 }).toArray()));
 app.patch("/api/admin/services/:id/approval", auth("admin"), async (req, res) => {
   const status = req.body?.approvalStatus;
   if (!["approved","rejected"].includes(status)) throw fail(400, "Invalid status");
   const r = await services.updateOne({ _id: oid(req.params.id) }, { $set: { approvalStatus: status } });
   if (!r.matchedCount) throw fail(404, "Service not found");
   ok(res, { approvalStatus: status });
+});
+app.patch("/api/admin/services/:id/availability", auth("admin"), async (req, res) => {
+  const { isAvailable } = req.body ?? {};
+  if (typeof isAvailable !== "boolean") throw fail(400, "Invalid availability");
+  const _id = oid(req.params.id);
+  const filter = { _id };
+  if (isAvailable) filter.approvalStatus = "approved";
+  const r = await services.updateOne(filter, { $set: { isAvailable } });
+  if (!r.matchedCount) {
+    if (!(await services.findOne({ _id }, { projection: { _id: 1 } }))) throw fail(404, "Service not found");
+    throw fail(409, "Only approved services can be published");
+  }
+  ok(res, { isAvailable });
+});
+app.get("/api/admin/stats", auth("admin"), async (req, res) => {
+  const [totalUsers, totalTechnicians, pendingServices] = await Promise.all([
+    users.countDocuments({}),
+    users.countDocuments({ role: "technician" }),
+    services.countDocuments({ approvalStatus: "pending" }),
+  ]);
+  ok(res, { totalUsers, totalTechnicians, pendingServices });
+});
+app.get("/api/admin/users", auth("admin"), async (req, res) =>
+  ok(res, await users.find({}, {
+    projection: { name: 1, email: 1, role: 1, image: 1, createdAt: 1 },
+  }).sort({ createdAt: -1 }).toArray()));
+app.patch("/api/admin/users/:id/role", auth("admin"), async (req, res) => {
+  const _id = oid(req.params.id);
+  if (String(req.user._id) === String(_id)) throw fail(409, "You cannot change your own role");
+  const { role } = req.body ?? {};
+  if (!["customer","technician","admin"].includes(role)) throw fail(400, "Invalid role");
+  const r = await users.updateOne({ _id }, { $set: { role } });
+  if (!r.matchedCount) throw fail(404, "User not found");
+  ok(res, { role });
+});
+app.get("/api/admin/bookings", auth("admin"), async (req, res) =>
+  ok(res, await bookings.find().sort({ createdAt: -1 }).toArray()));
+app.get("/api/admin/payments", auth("admin"), async (req, res) => {
+  const [rows, revenue] = await Promise.all([
+    payments.find().sort({ paidAt: -1 }).toArray(),
+    payments.aggregate([{ $group: { _id: null, total: { $sum: "$amount" } } }]).toArray(),
+  ]);
+  ok(res, { payments: rows, totalRevenue: revenue[0]?.total ?? 0 });
 });
 
 app.post("/api/bookings", auth("customer"), async (req, res) => {
@@ -172,9 +285,12 @@ app.post("/api/bookings", auth("customer"), async (req, res) => {
   catch (e) { if (e.code === 11000) throw fail(409, "You already have an active request for this service."); throw e; }
   ok(res, doc, 201);
 });
-for (const [path, role, field] of [["my","customer","customerEmail"],["technician","technician","technicianEmail"]])
-  app.get(`/api/bookings/${path}`, auth(role), async (req, res) =>
-    ok(res, await bookings.find({ [field]: req.user.email }).sort({ createdAt: -1 }).limit(100).toArray()));
+app.get("/api/bookings/my", auth("customer"), async (req, res) => {
+  const rows = await bookings.find({ customerEmail: req.user.email }).sort({ createdAt: -1 }).limit(100).toArray();
+  ok(res, await addTechnicianImages(rows));
+});
+app.get("/api/bookings/technician", auth("technician"), async (req, res) =>
+  ok(res, await bookings.find({ technicianEmail: req.user.email }).sort({ createdAt: -1 }).limit(100).toArray()));
 
 async function move(req, field, from, status, extra = {}) {
   const r = await bookings.findOneAndUpdate({ _id: oid(req.params.id), [field]: req.user.email, status: from },
@@ -216,6 +332,22 @@ app.get("/api/payments/verify", auth("customer"), async (req, res) => {
   const s = await requireStripe().checkout.sessions.retrieve(text(req.query.session_id, "session"));
   if (s.metadata?.customerEmail !== req.user.email) throw fail(403, "Forbidden");
   ok(res, await finalize(s.id));
+});
+app.get("/api/payments/my", auth("customer"), async (req, res) =>
+  ok(res, await payments.find({ customerEmail: req.user.email }).sort({ paidAt: -1 }).toArray()));
+app.get("/api/payments/:bookingId/invoice", auth("customer"), async (req, res) => {
+  const bookingId = String(oid(req.params.bookingId));
+  const payment = await payments.findOne({
+    bookingId, customerEmail: req.user.email, paymentStatus: "paid",
+  });
+  if (!payment) throw fail(404, "Paid invoice not found");
+  const invoice = await createInvoicePdf(payment);
+  res.set({
+    "Content-Type": "application/pdf",
+    "Content-Disposition": `attachment; filename="fixmate-invoice-${bookingId}.pdf"`,
+    "Cache-Control": "private, no-store",
+  });
+  res.send(invoice);
 });
 
 app.use((err, req, res, next) => {
